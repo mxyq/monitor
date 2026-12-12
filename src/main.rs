@@ -1045,6 +1045,9 @@ async fn housekeeping(app: Shared) {
     let mut folded = None;
     loop {
         // First, so the midnight pass does not wait on anything below.
+        if let Err(e) = app.db.roll_traffic_periods() {
+            warn!("rolling traffic periods failed: {e:#}");
+        }
         if let Err(e) = renew_online_nodes(&app) {
             warn!("rolling expiry dates failed: {e:#}");
         }

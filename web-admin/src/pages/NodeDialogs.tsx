@@ -10,7 +10,7 @@ import { Switch } from "@/components/ui/switch"
 import { Field, OptionRow, Segments } from "@/components/common"
 import { nameText, NodePicker } from "@/components/pickers"
 import { SuggestInput, ZoneInput } from "@/components/suggest"
-import { api, changes, gbOf, type Node, trafficCorrection } from "@/lib/api"
+import { api, changes, gbOf, type Node, type TrafficLimitMode, trafficCorrection } from "@/lib/api"
 import { addMonths, clockSeconds, clockTime, cycleMonths, utcOffset } from "@/lib/format"
 import { unresolvedOf, useSettings, zonesOf } from "@/lib/settings"
 
@@ -196,6 +196,7 @@ const NODE_TABS: { key: NodeTab; label: string }[] = [
 const PAGE_OF: Partial<Record<keyof Node, NodeTab>> = {
   traffic_mode: "traffic",
   traffic_limit: "traffic",
+  traffic_limit_mode: "traffic",
   traffic_base: "traffic",
   traffic_reset_day: "traffic",
   traffic_reset_time: "traffic",
@@ -219,6 +220,9 @@ export function NodeForm({ node, nodes, onClose, onSaved }: {
   // The GB everything on the traffic page is entered in, the provider's.
   const gb = gbOf(form.traffic_base)
   const [limitGb, setLimitGb] = useState(String(node.traffic_limit / gbOf(node.traffic_base) || ""))
+  const [limitMode, setLimitMode] = useState<TrafficLimitMode>(
+    node.traffic_limit_mode ?? (node.traffic_limit > 0 ? "manual" : "none"),
+  )
   // Text, as the limit is: a number state turns an emptied box into 0.
   const [resetDay, setResetDay] = useState(String(node.traffic_reset_day))
   const [resetTime, setResetTime] = useState(clockTime(node.traffic_reset_time ?? 0))
@@ -266,6 +270,9 @@ export function NodeForm({ node, nodes, onClose, onSaved }: {
     if (!form.name.trim()) return refuse("basic", "请填写节点名称")
     const resetOn = Number(resetDay)
     if (!Number.isInteger(resetOn) || resetOn < 1 || resetOn > 31) return refuse("traffic", "每月重置日要填 1–31 之间的整数")
+    if (limitMode === "manual" && (!limitGb.trim() || Number(limitGb) <= 0)) {
+      return refuse("traffic", "手动额度要大于 0")
+    }
     // The hub refuses a length out of range and stores a named one by name, so
     // an unchanged length is compared in months, not in spelling.
     const cycle = unit === "once" ? "once" : `${length}m`
@@ -278,6 +285,7 @@ export function NodeForm({ node, nodes, onClose, onSaved }: {
       group: (form.group ?? "").trim(),
       traffic_mode: form.traffic_mode,
       traffic_limit: Math.round(Number(limitGb) * gb),
+      traffic_limit_mode: limitMode,
       traffic_base: form.traffic_base,
       traffic_reset_day: resetOn,
       traffic_reset_time: clockSeconds(resetTime),
@@ -291,6 +299,9 @@ export function NodeForm({ node, nodes, onClose, onSaved }: {
       ipv6_pin: (form.ipv6_pin ?? "").trim(),
       country_pin: (form.country_pin ?? "").trim().toUpperCase(),
     })
+    if (limitMode === "manual" && node.traffic_limit_mode !== "manual") {
+      patch.traffic_limit = Math.round(Number(limitGb) * gb)
+    }
     const correction = trafficCorrection(pristine.current, traffic, gb)
     if ([patch.traffic_limit, ...Object.values(correction)].some((v) => v !== undefined && (!Number.isSafeInteger(v) || v < 0))) {
       return refuse("traffic", "流量必须是有效的非负数，且不能超出精确计数范围")
@@ -426,9 +437,26 @@ export function NodeForm({ node, nodes, onClose, onSaved }: {
                     read in share the next, each taking a row of its own on a
                     phone, where the time with its seconds needs the width. */}
                 <div className="grid grid-cols-2 gap-4">
-                  <Field label="每月额度 (GB)">
-                    <Input type="number" value={limitGb} onChange={(e) => setLimitGb(e.target.value)} placeholder="不限" />
+                  <Field label="额度来源" className="col-span-2">
+                    <Select value={limitMode} onValueChange={(v) => setLimitMode(v === "manual" || v === "none" ? v : "auto")}>
+                      <SelectTrigger className="w-full"><SelectValue /></SelectTrigger>
+                      <SelectContent position="popper">
+                        <SelectItem value="auto">自动（最近 24 个完整周期最大值）</SelectItem>
+                        <SelectItem value="manual">手动填写</SelectItem>
+                        <SelectItem value="none">不限</SelectItem>
+                      </SelectContent>
+                    </Select>
                   </Field>
+                  {limitMode === "manual" && (
+                    <Field label="每月额度 (GB)" className="col-span-2">
+                      <Input type="number" value={limitGb} onChange={(e) => setLimitGb(e.target.value)} placeholder="填写额度" />
+                    </Field>
+                  )}
+                  {limitMode === "auto" && (
+                    <Field label="自动额度 (GB)" hint="没有完整周期时暂时不限" className="col-span-2">
+                      <Input type="number" disabled value={limitGb} placeholder="等待首月数据" />
+                    </Field>
+                  )}
                   <Field label="计算方式">
                     <Select value={form.traffic_mode} onValueChange={(v) => set("traffic_mode", v)}>
                       <SelectTrigger className="w-full"><SelectValue /></SelectTrigger>

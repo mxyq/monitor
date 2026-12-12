@@ -283,6 +283,8 @@ struct NodeView<'a> {
     total_tx: i64,
     traffic_base: u32,
     traffic_limit: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    traffic_limit_mode: Option<&'a str>,
     traffic_mode: &'a str,
     traffic_reset_day: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -350,6 +352,7 @@ fn node_view<'a>(
     full: bool,
     now: DateTime<Utc>,
     hub: &Zone,
+    auto_limit: i64,
 ) -> NodeView<'a> {
     // The three capacities arrive in every `Metrics`. The stored figure follows the
     // reports a minute at a time and as the session ends, so it lags a disk mounted
@@ -474,7 +477,12 @@ fn node_view<'a>(
         // out in so the figures match its dashboard. Public: it describes the
         // provider's arithmetic, not the machine.
         traffic_base: node.traffic_base,
-        traffic_limit: node.traffic_limit,
+        traffic_limit: match node.traffic_limit_mode.as_str() {
+            "manual" => node.traffic_limit,
+            "auto" => auto_limit,
+            _ => 0,
+        },
+        traffic_limit_mode: full.then_some(node.traffic_limit_mode.as_str()),
         traffic_mode: &node.traffic_mode,
         traffic_reset_day: node.traffic_reset_day,
         traffic_reset_time: full.then_some(node.traffic_reset_time),
@@ -493,6 +501,7 @@ fn with_visible_nodes<T>(
 ) -> Result<T, anyhow::Error> {
     let nodes = app.db.nodes()?;
     let traffic = app.db.all_traffic();
+    let auto_limits = app.db.auto_traffic_limits(&nodes)?;
     // Read before the agents' lock, as the two above are: a read of the
     // database can wait on a batch commit.
     let hub = app.db.hub_zone();
@@ -502,7 +511,17 @@ fn with_visible_nodes<T>(
     let views: Vec<_> = nodes
         .iter()
         .filter(|n| full || n.public)
-        .map(|n| node_view(n, agents.get(&n.id), traffic.get(&n.id).unwrap_or(&none), full, now, &hub))
+        .map(|n| {
+            node_view(
+                n,
+                agents.get(&n.id),
+                traffic.get(&n.id).unwrap_or(&none),
+                full,
+                now,
+                &hub,
+                auto_limits.get(&n.id).copied().unwrap_or(0),
+            )
+        })
         .collect();
     Ok(f(&views))
 }
@@ -1030,6 +1049,16 @@ fn node_limits(reset_day: Option<u32>, price: Option<f64>, limit: Option<i64>) -
     None
 }
 
+fn limit_mode_error(mode: &str, limit: Option<i64>) -> Option<&'static str> {
+    if !["auto", "manual", "none"].contains(&mode) {
+        return Some("流量额度来源要是自动、手动或不限");
+    }
+    if mode == "manual" && limit.is_some_and(|v| v <= 0) {
+        return Some("手动额度要大于 0");
+    }
+    None
+}
+
 fn base_error(base: Option<u32>) -> Option<&'static str> {
     base.filter(|b| ![1000, 1024].contains(b)).map(|_| "流量计量只能是 1000 或 1024")
 }
@@ -1109,6 +1138,9 @@ fn patch_error(node: &mut NodePatch) -> Option<&'static str> {
         }
     }
     node_limits(node.traffic_reset_day, node.price, node.traffic_limit)
+        .or_else(|| {
+            node.traffic_limit_mode.as_deref().and_then(|mode| limit_mode_error(mode, node.traffic_limit))
+        })
         .or_else(|| base_error(node.traffic_base))
         .or_else(|| billing_error(node.currency.as_mut(), node.billing_cycle.as_mut()))
         .or_else(|| reset_error(node.traffic_reset_time, node.billing_timezone.as_mut()))
@@ -1223,6 +1255,7 @@ pub async fn create_node(
     let Ok(Json(mut node)) = body else { return bad("节点数据格式不对") };
     if let Some(message) = name_error(&mut node.name)
         .or_else(|| node_limits(Some(node.traffic_reset_day), Some(node.price), Some(node.traffic_limit)))
+        .or_else(|| limit_mode_error(&node.traffic_limit_mode, Some(node.traffic_limit)))
         .or_else(|| base_error(Some(node.traffic_base)))
         .or_else(|| group_error(&mut node.group))
         .or_else(|| billing_error(Some(&mut node.currency), Some(&mut node.billing_cycle)))
@@ -3793,6 +3826,8 @@ mod tests {
             json!({"name": "x", "traffic_reset_day": 99}),
             json!({"name": "x", "price": -5.0}),
             json!({"name": "x", "traffic_limit": -1}),
+            json!({"name": "x", "traffic_limit_mode": "sometimes"}),
+            json!({"name": "x", "traffic_limit_mode": "manual", "traffic_limit": 0}),
             json!({"name": "x", "currency": "USDT"}),
             json!({"name": "x", "currency": "港币"}),
             json!({"name": "x", "billing_cycle": "0m"}),
@@ -4042,6 +4077,7 @@ mod tests {
             "notify",
             "remark",
             "report_domain",
+            "traffic_limit_mode",
             "traffic_reset_time",
         ];
         let view = &visible_nodes(&app, false).unwrap()[0];
@@ -4121,6 +4157,7 @@ mod tests {
         assert!(added.public);
         assert_eq!(added.billing_cycle, "monthly");
         assert_eq!(added.traffic_reset_day, 1);
+        assert_eq!(added.traffic_limit_mode, "auto");
 
         let created = create_node(Admin, State(app.clone()), panel_headers(), Ok(Json(added))).await;
         assert_eq!(created.status(), StatusCode::OK);
@@ -4318,6 +4355,20 @@ mod tests {
 
         node(&app, "never", true);
         assert_eq!(visible_nodes(&app, true).unwrap()[0]["last_seen_ago"], Value::Null, "never seen");
+    }
+
+    #[test]
+    fn an_auto_allowance_uses_the_maximum_complete_period() {
+        let app = app();
+        let id = node(&app, "n", true);
+        app.db.execute_for_test(&format!(
+            "INSERT INTO traffic_history (node_id, period_start, rx, tx)
+             VALUES ({id}, '2026-10-01', 100, 20),
+                    ({id}, '2026-11-01', 80, 40)"
+        ));
+        let view = &visible_nodes(&app, true).unwrap()[0];
+        assert_eq!(view["traffic_limit_mode"], "auto");
+        assert_eq!(view["traffic_limit"], 120);
     }
 
     /// The stored capacities trail the reports by up to a minute, and a disk is

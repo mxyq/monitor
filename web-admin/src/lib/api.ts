@@ -23,6 +23,8 @@ export type Metrics = {
   procs: number
 }
 
+export type TrafficLimitMode = "auto" | "manual" | "none"
+
 export type Node = {
   id: number
   name: string
@@ -53,6 +55,8 @@ export type Node = {
   /** How the provider counts a GB, 1000 or 1024: the allowance is entered and this node's traffic shown in it. */
   traffic_base: number
   traffic_mode: string
+  /** Panel only. Absent from hubs predating automatic allowances. */
+  traffic_limit_mode?: TrafficLimitMode
   traffic_reset_day: number
   /** Panel only. Seconds from midnight on the reset day, in `billing_timezone`. */
   traffic_reset_time?: number

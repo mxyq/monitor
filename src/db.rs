@@ -89,6 +89,7 @@ CREATE TABLE IF NOT EXISTS node (
   expires_at    TEXT,
   remark        TEXT    NOT NULL DEFAULT '',
   traffic_limit INTEGER NOT NULL DEFAULT 0,
+  traffic_limit_mode TEXT NOT NULL DEFAULT 'auto',
   -- How the provider counts a GB: 1024 (GiB) or 1000. Bytes are stored as
   -- bytes either way; this decides only how the allowance is entered and how
   -- this node's traffic is written out.
@@ -171,6 +172,14 @@ CREATE TABLE IF NOT EXISTS traffic (
   day_tx INTEGER NOT NULL DEFAULT 0,
   day_start TEXT NOT NULL DEFAULT ''
 );
+
+CREATE TABLE IF NOT EXISTS traffic_history (
+  node_id INTEGER NOT NULL REFERENCES node(id) ON DELETE CASCADE,
+  period_start TEXT NOT NULL,
+  rx INTEGER NOT NULL,
+  tx INTEGER NOT NULL,
+  PRIMARY KEY (node_id, period_start)
+) WITHOUT ROWID;
 
 CREATE TABLE IF NOT EXISTS metric (
   node_id INTEGER NOT NULL REFERENCES node(id) ON DELETE CASCADE,
@@ -264,7 +273,7 @@ CREATE TABLE IF NOT EXISTS session (
 /// cannot: `open` runs `SCHEMA` before migrating, and on an older file the
 /// column is not there yet. `an_upgraded_release_matches_a_fresh_database`
 /// holds every migration to these rules, starting from v1.0.0's schema.
-const SCHEMA_VERSION: i64 = 16;
+const SCHEMA_VERSION: i64 = 17;
 
 /// Adds a column older databases lack. A duplicate column indicates the
 /// migration has already run; every other error must propagate.
@@ -456,6 +465,25 @@ fn migrate_to_16(conn: &Connection) -> Result<()> {
     add_column(conn, "node", "report_interval INTEGER NOT NULL DEFAULT 0")
 }
 
+fn migrate_to_17(conn: &Connection) -> Result<()> {
+    add_column(conn, "node", "traffic_limit_mode TEXT NOT NULL DEFAULT 'auto'")?;
+    conn.execute(
+        "UPDATE node SET traffic_limit_mode =
+           CASE WHEN traffic_limit > 0 THEN 'manual' ELSE 'none' END",
+        [],
+    )?;
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS traffic_history (
+           node_id INTEGER NOT NULL REFERENCES node(id) ON DELETE CASCADE,
+           period_start TEXT NOT NULL,
+           rx INTEGER NOT NULL,
+           tx INTEGER NOT NULL,
+           PRIMARY KEY (node_id, period_start)
+         ) WITHOUT ROWID;",
+    )?;
+    Ok(())
+}
+
 /// Brings a database already in service up to `SCHEMA_VERSION` and stamps it.
 /// `from` is its current version, so a fresh file passes `SCHEMA_VERSION` and
 /// receives only the stamp.
@@ -517,16 +545,20 @@ fn migrate(conn: &Connection, from: i64) -> Result<()> {
     if from < 16 {
         migrate_to_16(&tx)?;
     }
+    if from < 17 {
+        migrate_to_17(&tx)?;
+    }
     tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
     tx.commit()?;
     Ok(())
 }
 
 /// Every table this build keeps.
-const TABLES: [&str; 10] = [
+const TABLES: [&str; 11] = [
     "setting",
     "node",
     "traffic",
+    "traffic_history",
     "metric",
     "ping_task",
     "ping_node",
@@ -536,9 +568,9 @@ const TABLES: [&str; 10] = [
     "ping_hour",
 ];
 
-/// The tables `migrate_to_11` adds. A backup taken before it lacks them and is
+/// Tables added by migrations. A backup taken before them lacks them and is
 /// still a backup this build restores.
-const HOURLY_TABLES: [&str; 2] = ["metric_hour", "ping_hour"];
+const MIGRATION_TABLES: [&str; 3] = ["traffic_history", "metric_hour", "ping_hour"];
 
 /// One node's stored configuration and last known facts.
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
@@ -567,6 +599,9 @@ pub struct Node {
     /// Monthly allowance in bytes; 0 means unmetered.
     #[serde(default)]
     pub traffic_limit: i64,
+    /// How the monthly allowance is chosen: automatic, manual or none.
+    #[serde(default = "auto_limit")]
+    pub traffic_limit_mode: String,
     /// Bytes in the provider's KB: 1000 or 1024. Read back as 1024 unless 1000.
     #[serde(default = "binary")]
     pub traffic_base: u32,
@@ -682,6 +717,7 @@ pub struct NodePatch {
     pub public_remark: Option<String>,
     pub domain_public: Option<bool>,
     pub traffic_limit: Option<i64>,
+    pub traffic_limit_mode: Option<String>,
     pub traffic_base: Option<u32>,
     pub traffic_mode: Option<String>,
     pub traffic_reset_day: Option<u32>,
@@ -720,6 +756,9 @@ fn one() -> u32 {
 fn binary() -> u32 {
     1024
 }
+fn auto_limit() -> String {
+    "auto".into()
+}
 
 #[derive(Serialize, Debug, Clone, Default, PartialEq)]
 pub struct Traffic {
@@ -742,13 +781,37 @@ impl Traffic {
     /// figure. The traffic alert and `node_view` both read this, so the
     /// percentage an alert quotes matches the usage the pages show.
     pub fn month_used(&self, traffic_mode: &str) -> i64 {
+        Self::used(self.month_rx, self.month_tx, traffic_mode)
+    }
+
+    /// Usage as one of the plan's four counting modes.
+    pub fn used(rx: i64, tx: i64, traffic_mode: &str) -> i64 {
         match traffic_mode {
-            "up" => self.month_tx,
-            "down" => self.month_rx,
-            "max" => self.month_rx.max(self.month_tx),
-            _ => self.month_rx.saturating_add(self.month_tx),
+            "up" => tx,
+            "down" => rx,
+            "max" => rx.max(tx),
+            _ => rx.saturating_add(tx),
         }
     }
+}
+
+/// Stores one complete billing period and keeps only the newest 24.
+fn save_traffic_period(conn: &Connection, node_id: i64, period: &str, rx: i64, tx: i64) -> Result<()> {
+    conn.execute(
+        "INSERT INTO traffic_history (node_id, period_start, rx, tx)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(node_id, period_start) DO UPDATE SET rx=excluded.rx, tx=excluded.tx",
+        params![node_id, period, rx, tx],
+    )?;
+    conn.execute(
+        "DELETE FROM traffic_history
+         WHERE node_id=?1 AND period_start NOT IN (
+           SELECT period_start FROM traffic_history
+           WHERE node_id=?1 ORDER BY period_start DESC LIMIT 24
+         )",
+        [node_id],
+    )?;
+    Ok(())
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
@@ -1361,9 +1424,9 @@ impl Db {
             // caller sends sort 0, which would tie with whatever the last reorder
             // placed first.
             "INSERT INTO node (id, name, token, sort, public, price, currency, billing_cycle,
-                               expires_at, remark, traffic_limit, traffic_mode, traffic_reset_day, created_at,
+                               expires_at, remark, traffic_limit, traffic_limit_mode, traffic_mode, traffic_reset_day, created_at,
                                group_name, traffic_reset_time, billing_timezone, traffic_base)
-             VALUES (?14,?1,?2,(SELECT COALESCE(MIN(sort),1)-1 FROM node),?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,
+             VALUES (?14,?1,?2,(SELECT COALESCE(MIN(sort),1)-1 FROM node),?3,?4,?5,?6,?7,?8,?9,?18,?10,?11,?12,?13,
                      ?15,?16,?17)",
             params![
                 n.name,
@@ -1382,7 +1445,8 @@ impl Db {
                 id,
                 n.traffic_reset_time,
                 n.billing_timezone,
-                n.traffic_base
+                n.traffic_base,
+                if n.traffic_limit_mode.is_empty() { "auto" } else { &n.traffic_limit_mode }
             ],
         )?;
         // Created in a group, it joins that group's rows as a node moved into it
@@ -1457,7 +1521,8 @@ impl Db {
                                  traffic_reset_time=COALESCE(?19,traffic_reset_time),
                                  billing_timezone=COALESCE(?20,billing_timezone),
                                  traffic_base=COALESCE(?21,traffic_base),
-                                 domain_public=COALESCE(?22,domain_public)
+                                 domain_public=COALESCE(?22,domain_public),
+                                 traffic_limit_mode=COALESCE(?23,traffic_limit_mode)
                  WHERE id=?1",
             )?;
             for id in ids {
@@ -1483,7 +1548,8 @@ impl Db {
                     n.traffic_reset_time,
                     n.billing_timezone,
                     n.traffic_base,
-                    n.domain_public
+                    n.domain_public,
+                    n.traffic_limit_mode
                 ])?;
                 // Dropping the transaction uncommitted rolls back the nodes
                 // already updated.
@@ -1743,6 +1809,89 @@ impl Db {
         rows.map(|r| r.flatten().collect()).unwrap_or_default()
     }
 
+    /// The automatic allowance of each node, from its 24 newest complete
+    /// billing periods. A node with no complete period is absent.
+    pub fn auto_traffic_limits(&self, nodes: &[Node]) -> Result<HashMap<i64, i64>> {
+        let modes: HashMap<i64, &str> = nodes
+            .iter()
+            .filter(|n| n.traffic_limit_mode == "auto")
+            .map(|n| (n.id, n.traffic_mode.as_str()))
+            .collect();
+        if modes.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let conn = self.conn();
+        let mut stmt = conn.prepare_cached(
+            "SELECT node_id, rx, tx FROM traffic_history ORDER BY node_id, period_start DESC",
+        )?;
+        let rows =
+            stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)))?;
+        let mut seen = HashMap::new();
+        let mut limits: HashMap<i64, i64> = HashMap::new();
+        for row in rows {
+            let (node_id, rx, tx) = row?;
+            let Some(mode) = modes.get(&node_id) else { continue };
+            let count = seen.entry(node_id).or_insert(0usize);
+            if *count >= 24 {
+                continue;
+            }
+            *count += 1;
+            let used = Traffic::used(rx, tx, mode);
+            limits.entry(node_id).and_modify(|limit| *limit = (*limit).max(used)).or_insert(used);
+        }
+        Ok(limits)
+    }
+
+    /// Saves completed billing periods and starts any period whose old
+    /// counters have not been observed since the reset. It runs in the
+    /// housekeeping pass as well as on report booking, so an offline node's
+    /// last complete period is not lost.
+    pub fn roll_traffic_periods(&self) -> Result<usize> {
+        let now = Utc::now();
+        let hub = self.hub_zone();
+        let mut conn = self.conn();
+        let transaction = conn.transaction()?;
+        let rows = {
+            let mut stmt = transaction.prepare_cached(
+                "SELECT t.node_id, t.month_rx, t.month_tx, t.month_start,
+                        n.traffic_reset_day, n.traffic_reset_time, n.billing_timezone
+                   FROM traffic t JOIN node n ON n.id=t.node_id",
+            )?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, u32>(4)?,
+                        r.get::<_, u32>(5)?,
+                        r.get::<_, String>(6)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
+        let mut rolled = 0;
+        for (node_id, rx, total_tx, month_start, reset_day, reset_time, billing_timezone) in rows {
+            let billing = Zone::billing(&billing_timezone, &hub);
+            let period = period_start(billing_date(now, reset_time, &billing), reset_day);
+            let stored = month_start.parse::<NaiveDate>().ok();
+            if stored.is_some_and(|start| start < period) {
+                save_traffic_period(&transaction, node_id, &month_start, rx, total_tx)?;
+            }
+            if stored.map_or(true, |start| start < period) {
+                transaction.execute(
+                    "UPDATE traffic SET month_rx=0, month_tx=0, month_start=?2 WHERE node_id=?1",
+                    params![node_id, period.to_string()],
+                )?;
+                rolled += 1;
+            }
+        }
+        transaction.commit()?;
+        Ok(rolled)
+    }
+
     /// Runs a statement on the writer, for tests that need the database to fail.
     #[cfg(test)]
     pub fn execute_for_test(&self, sql: &str) {
@@ -1849,6 +1998,8 @@ impl Db {
             })?;
         let hub = Zone::hub(hub.as_deref());
         let billing = Zone::billing(&billing, &hub);
+        let old_month_rx = month_rx;
+        let old_month_tx = month_tx;
 
         // Only bytes this hub observed a counter climb through are booked.
         // Without a baseline under this exact boot there is nothing to subtract
@@ -1933,6 +2084,13 @@ impl Db {
         let period = period_start(billed, reset_day).to_string();
         if month_start != period {
             // A new billing period restarts the month counter but not the total.
+            if let Ok(old_period) = month_start.parse::<NaiveDate>() {
+                if let Ok(current_period) = period.parse::<NaiveDate>() {
+                    if old_period < current_period {
+                        save_traffic_period(&conn, node_id, &month_start, old_month_rx, old_month_tx)?;
+                    }
+                }
+            }
             month_rx = d_rx;
             month_tx = d_tx;
         }
@@ -2872,7 +3030,7 @@ impl Db {
         }
         // The hourly tables are created by the migration below; their columns are
         // compared with the rest once it has run.
-        for table in TABLES.iter().filter(|t| !HOURLY_TABLES.contains(t)) {
+        for table in TABLES.iter().filter(|t| !MIGRATION_TABLES.contains(t)) {
             let found: i64 = candidate.query_row(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1",
                 [table],
@@ -3105,7 +3263,7 @@ fn put_setting(conn: &Connection, key: &str, value: &str) -> Result<()> {
 /// Every read of the node list -- the public page, the live push, each sweep --
 /// maps all rows.
 const NODE_COLUMNS: &str = "id, name, public, sort, price, currency, billing_cycle, expires_at, remark, \
-     public_remark, traffic_limit, traffic_base, traffic_mode, traffic_reset_day, traffic_reset_time, billing_timezone, hostname, report_domain, domain_public, report_interval, os, kernel, arch, virt, cpu_name, \
+     public_remark, traffic_limit, traffic_limit_mode, traffic_base, traffic_mode, traffic_reset_day, traffic_reset_time, billing_timezone, hostname, report_domain, domain_public, report_interval, os, kernel, arch, virt, cpu_name, \
      cpu_cores, mem_total, swap_total, disk_total, agent_version, ip, ip_other, ipv4, ipv6, country, country_pin, \
      group_name, ipv4_pin, ipv6_pin, last_seen, notify, down_since, token";
 
@@ -3128,6 +3286,7 @@ fn row_to_node(r: &rusqlite::Row<'_>) -> Node {
         remark: s(),
         public_remark: s(),
         traffic_limit: n(),
+        traffic_limit_mode: s(),
         // 1024 for anything but 1000, so no stored value divides by another.
         traffic_base: if n() == 1000 { 1000 } else { 1024 },
         traffic_mode: s(),
@@ -3259,6 +3418,7 @@ mod tests {
             (&n.billing_cycle, "billing_cycle"),
             (&n.remark, "remark"),
             (&n.public_remark, "public_remark"),
+            (&n.traffic_limit_mode, "traffic_limit_mode"),
             (&n.traffic_mode, "traffic_mode"),
             (&n.billing_timezone, "billing_timezone"),
             (&n.hostname, "hostname"),
@@ -4006,6 +4166,15 @@ mod tests {
         assert_eq!((t.month_rx, t.month_tx), (500, 100), "a new period counts only this report's delta");
         assert_eq!((t.day_rx, t.day_tx), (2_000, 700), "the day carries on across a billing rollover");
         assert_eq!(t.total_rx, 10_000, "lifetime total is untouched by either rollover");
+        let (rx, tx): (i64, i64) = db
+            .conn()
+            .query_row(
+                "SELECT rx, tx FROM traffic_history WHERE node_id=?1 AND period_start='1999-01-01'",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((rx, tx), (9_500, 4_600), "the completed period was saved");
     }
 
     /// A reading is dated by its arrival, which for one held back over a boundary
@@ -4076,6 +4245,50 @@ mod tests {
     fn usage_is_counted_the_way_the_plan_meters_it() {
         let t = Traffic { month_rx: 3, month_tx: 5, ..Default::default() };
         assert_eq!(["sum", "up", "down", "max"].map(|mode| t.month_used(mode)), [8, 5, 3, 5]);
+    }
+
+    #[test]
+    fn housekeeping_saves_offline_periods_and_auto_limits_use_the_maximum() {
+        let db = db();
+        let id = node(&db, 1);
+        db.conn()
+            .execute(
+                "UPDATE traffic SET month_rx=100, month_tx=50, month_start='2020-01-01' WHERE node_id=?1",
+                [id],
+            )
+            .unwrap();
+        assert_eq!(db.roll_traffic_periods().unwrap(), 1);
+        let (rx, tx): (i64, i64) = db
+            .conn()
+            .query_row(
+                "SELECT rx, tx FROM traffic_history WHERE node_id=?1 AND period_start='2020-01-01'",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((rx, tx), (100, 50));
+        let nodes = db.nodes().unwrap();
+        assert_eq!(db.auto_traffic_limits(&nodes).unwrap()[&id], 150);
+    }
+
+    #[test]
+    fn traffic_history_keeps_only_the_newest_24_periods() {
+        let db = db();
+        let id = node(&db, 1);
+        let conn = db.conn();
+        for i in 0..25 {
+            let year = 2020 + i / 12;
+            let month = i % 12 + 1;
+            save_traffic_period(&conn, id, &format!("{year}-{month:02}-01"), i, i).unwrap();
+        }
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM traffic_history WHERE node_id=?1", [id], |r| r.get(0))
+            .unwrap();
+        let oldest: String = conn
+            .query_row("SELECT MIN(period_start) FROM traffic_history WHERE node_id=?1", [id], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 24);
+        assert_eq!(oldest, "2020-02-01");
     }
 
     #[test]
@@ -4950,11 +5163,14 @@ mod tests {
                 "{table}"
             );
         }
+        let mode: String =
+            db.conn().query_row("SELECT traffic_limit_mode FROM node WHERE id=1", [], |r| r.get(0)).unwrap();
+        assert_eq!(mode, "none", "an existing unlimited node stays unlimited");
         let upgraded = dump(&db.conn());
         // One row per table, plus the id high marks `open` records.
         assert_eq!(
             upgraded.len(),
-            TABLES.len() - HOURLY_TABLES.len() + ID_TABLES.len(),
+            TABLES.len() - MIGRATION_TABLES.len() + ID_TABLES.len(),
             "every row survives: {upgraded:#?}"
         );
 
